@@ -26,8 +26,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let hudState = JarvisHUDState()
     private var mainWindow: JarvisMainWindowController?
     private var logWindow: LogStreamWindowController?
+    private var settingsWindow: SettingsWindowController?
+    private var aboutWindow: AboutWindowController?
     private var intensityDecayTimer: Timer?
     private var bootTask: Task<Void, Never>?
+
+    // Latest snapshot of subsystem info for the Settings panel.
+    private var settingsInfoCache: SettingsView.SettingsInfo = .empty
 
     // MARK: - Lifecycle
 
@@ -73,6 +78,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         logWindow?.window?.makeKeyAndOrderFront(nil)
     }
 
+    @objc private func showSettingsWindow() {
+        if settingsWindow == nil {
+            settingsWindow = SettingsWindowController(infoProvider: { [weak self] in
+                self?.settingsInfoCache ?? .empty
+            })
+        }
+        settingsWindow?.showWindow(nil)
+        settingsWindow?.window?.makeKeyAndOrderFront(nil)
+    }
+
+    @objc private func showAboutWindow() {
+        if aboutWindow == nil {
+            aboutWindow = AboutWindowController()
+        }
+        aboutWindow?.showWindow(nil)
+        aboutWindow?.window?.makeKeyAndOrderFront(nil)
+    }
+
     @objc private func toggleConversation() {
         guard let coord = coordinator else { return }
         Task { await coord.toggle() }
@@ -85,7 +108,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // ── Application menu ───────────────────────────────────────────────
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu()
-        appMenu.addItem(NSMenuItem(title: "About \(appName)", action: nil, keyEquivalent: ""))
+        let aboutItem = NSMenuItem(title: "About \(appName)", action: #selector(showAboutWindow), keyEquivalent: "")
+        aboutItem.target = self
+        appMenu.addItem(aboutItem)
+        appMenu.addItem(.separator())
+        let settingsItem = NSMenuItem(title: "Settings…", action: #selector(showSettingsWindow), keyEquivalent: ",")
+        settingsItem.target = self
+        appMenu.addItem(settingsItem)
         appMenu.addItem(.separator())
         appMenu.addItem(NSMenuItem(title: "Hide \(appName)", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h"))
         appMenu.addItem(NSMenuItem(title: "Quit \(appName)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
@@ -201,16 +230,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         )
 
-        let hk = HotkeyMonitor(keyCode: defaultHotkeyKeyCode) { [weak coord] in
-            LogStream.shared.log("F1 pressed", source: .app)
-            guard let coord else { return }
-            Task { await coord.toggle() }
-        }
-        hk.start()
-        self.hotkey = hk
+        // Pick hotkey behavior from the live setting.
+        let settings = TunableSettings.shared
+        let keyCode = UInt16(settings.hotkeyKeyCode)
+        let mode = settings.listenMode
+        LogStream.shared.log("listen mode: \(mode.label)", source: .app)
 
-        LogStream.shared.log("boot complete — press F1 (or Conversation → Toggle Conversation) to talk", source: .app)
-        try? await tts.speak("Voice POC ready. Press F1 to talk.")
+        switch mode {
+        case .toggle:
+            let hk = HotkeyMonitor(keyCode: keyCode, onKeyDown: { [weak coord] in
+                LogStream.shared.log("hotkey: pressed (toggle)", source: .app)
+                guard let coord else { return }
+                Task { await coord.toggle() }
+            })
+            hk.start()
+            self.hotkey = hk
+
+        case .pushToTalk:
+            let hk = HotkeyMonitor(
+                keyCode: keyCode,
+                onKeyDown: { [weak coord] in
+                    LogStream.shared.log("hotkey: press (PTT begin)", source: .app)
+                    guard let coord else { return }
+                    Task { await coord.beginPushToTalk() }
+                },
+                onKeyUp: { [weak coord] in
+                    LogStream.shared.log("hotkey: release (PTT end)", source: .app)
+                    guard let coord else { return }
+                    Task { await coord.endPushToTalk() }
+                }
+            )
+            hk.start()
+            self.hotkey = hk
+
+        case .alwaysOn:
+            // Still install the hotkey so the user can stop the conversation.
+            let hk = HotkeyMonitor(keyCode: keyCode, onKeyDown: { [weak coord] in
+                LogStream.shared.log("hotkey: pressed (stop always-on)", source: .app)
+                guard let coord else { return }
+                Task { await coord.toggle() }
+            })
+            hk.start()
+            self.hotkey = hk
+        }
+
+        LogStream.shared.log("boot complete (mode=\(mode.rawValue))", source: .app)
+        try? await tts.speak(bootBannerFor(mode))
+
+        // Always-on: jump straight into a conversation.
+        if mode == .alwaysOn {
+            LogStream.shared.log("starting always-on conversation", source: .app)
+            await coord.startAlwaysOn()
+        }
+
+        // Cache + refresh settings info for the Settings panel.
+        let initialModels = Self.fetchOllamaModelList()
+        await MainActor.run { [weak self] in
+            self?.settingsInfoCache = SettingsView.SettingsInfo(
+                activeWhisperModel: stt.modelName,
+                activeTTSVoice: tts.voice.name,
+                ollamaReachable: ollamaUp,
+                availableOllamaModels: initialModels
+            )
+        }
 
         // Mirror coordinator state into the HUD state at 4 Hz so the orb
         // and meters know what mode we're in.
@@ -234,6 +316,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         _ = stateMirror
+    }
+
+    private func bootBannerFor(_ mode: TunableSettings.ListenMode) -> String {
+        switch mode {
+        case .toggle:     return "Voice POC ready. Press F1 to talk."
+        case .pushToTalk: return "Voice POC ready. Hold F1 to talk."
+        case .alwaysOn:   return "Voice POC ready. Always listening."
+        }
+    }
+
+    /// Best-effort synchronous fetch of the local Ollama model list for the
+    /// Settings panel dropdown. Returns empty array on failure.
+    private nonisolated static func fetchOllamaModelList() -> [String] {
+        guard let url = URL(string: "http://localhost:11434/api/tags") else { return [] }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 2.0
+        var result: [String] = []
+        let sem = DispatchSemaphore(value: 0)
+        URLSession.shared.dataTask(with: req) { data, _, _ in
+            defer { sem.signal() }
+            guard let data,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let models = json["models"] as? [[String: Any]] else { return }
+            result = models.compactMap { $0["name"] as? String }.sorted()
+        }.resume()
+        _ = sem.wait(timeout: .now() + 2.5)
+        return result
     }
 
     private func startIntensityDecay() {

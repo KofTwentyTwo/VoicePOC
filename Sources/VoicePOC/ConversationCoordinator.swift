@@ -121,7 +121,7 @@ public actor ConversationCoordinator {
         public let lastTranscriptLen: Int
     }
 
-    /// Toggle the conversation. Hotkey calls this.
+    /// Toggle the conversation. Hotkey calls this when listenMode = .toggle.
     public func toggle() async {
         switch state {
         case .idle:
@@ -129,6 +129,43 @@ public actor ConversationCoordinator {
         case .listening, .thinking, .speaking:
             await endConversation(reason: "toggle")
         }
+    }
+
+    // MARK: - Push-to-talk
+
+    /// State for PTT: caller wants to end the listening phase as soon as
+    /// possible (i.e., key released). The capture loop checks this and bails
+    /// out of its silence-wait if set.
+    private var pttReleaseRequested = false
+
+    /// PTT — begin a turn while the user is holding the key.
+    public func beginPushToTalk() async {
+        switch state {
+        case .idle:
+            pttReleaseRequested = false
+            await startConversation()
+        case .listening, .thinking, .speaking:
+            // Already in conversation — start a fresh turn if we're idle-ish.
+            pttReleaseRequested = false
+        }
+    }
+
+    /// PTT — end the held turn. The capture loop will finalize on the next
+    /// iteration so STT runs over whatever the user said while the key was
+    /// down.
+    public func endPushToTalk() async {
+        pttReleaseRequested = true
+    }
+
+    /// Polled by `captureUtterance` to detect PTT release.
+    public func isPttReleaseRequested() -> Bool { pttReleaseRequested }
+    public func clearPttRelease() { pttReleaseRequested = false }
+
+    // MARK: - Always-on
+
+    /// Always-on mode: enter conversation on app start, stay forever.
+    public func startAlwaysOn() async {
+        await startConversation()
     }
 
     // MARK: - Conversation lifecycle
@@ -309,6 +346,13 @@ public actor ConversationCoordinator {
 
         for await buffer in capture.buffers {
             if Task.isCancelled || state == .idle { throw CancellationError() }
+            // PTT mode: user released the hotkey → end the turn now.
+            // Only finalize if we have at least some audio.
+            if pttReleaseRequested {
+                LogStream.shared.log("PTT: key released, finalizing turn (\(utterance.count) samples)", source: .audio)
+                clearPttRelease()
+                return utterance.isEmpty ? nil : utterance
+            }
             guard let ptr = buffer.floatChannelData?[0] else { continue }
             let n = Int(buffer.frameLength)
             if n == 0 { continue }
