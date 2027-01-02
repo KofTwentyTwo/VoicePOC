@@ -10,7 +10,16 @@ jobs:
     with:
       commands: |
         bash scripts/fetch-models.sh
-        swift build
-        swift test
+        # Use the committed pins and Grogu's verified SwiftPM cache. Upstream
+        # ONNX downloads may be unavailable even when the pins are present.
+        swift build --only-use-versions-from-resolved-file
+        swift test --only-use-versions-from-resolved-file
         xcodegen generate
-        xcodebuild -quiet -project VoicePOC.xcodeproj -scheme VoicePOCApp -configuration Debug -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO build
+        pins=VoicePOC.xcodeproj/project.xcworkspace/xcshareddata/swiftpm
+        mkdir -p "$pins"
+        cp Package.resolved "$pins/"
+        xcodebuild -quiet -project VoicePOC.xcodeproj -scheme VoicePOCApp \
+          -configuration Debug -destination 'platform=macOS,arch=arm64' \
+          -packageCachePath "$HOME/Library/Caches/org.swift.swiftpm" \
+          -skipPackageUpdates -onlyUsePackageVersionsFromResolvedFile \
+          CODE_SIGNING_ALLOWED=NO build

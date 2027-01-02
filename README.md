@@ -41,13 +41,18 @@ VoicePOC operates as a 4-stage pipeline running local models on the Apple Neural
 
 ## Build & Installation
 
+Run on Grogu. Keep the resolved versions in `Package.resolved`. The KOF runner
+has the pinned ONNX Runtime 1.24.2 source and both checksummed artifacts cached.
+If the upstream service is unavailable and the cache is cold, stop and restore
+the verified copies. Never disable TLS or change the checksums to force a build.
+
 ### Option 1: SwiftPM Library & CLI Build
 ```bash
 # Build the core VoicePOCKit framework
-swift build -c release
+swift build -c release --only-use-versions-from-resolved-file
 
 # Run integration tests
-swift test
+swift test --only-use-versions-from-resolved-file
 ```
 
 ### Option 2: Xcode App Bundle via XcodeGen
@@ -55,8 +60,13 @@ swift test
 # Generate the native Xcode project bundle
 xcodegen generate
 
-# Build and launch the standalone macOS application
-xcodebuild -project VoicePOC.xcodeproj -scheme VoicePOC -configuration Debug build
+# Build the standalone macOS application
+pins=VoicePOC.xcodeproj/project.xcworkspace/xcshareddata/swiftpm
+mkdir -p "$pins"
+cp Package.resolved "$pins/"
+xcodebuild -project VoicePOC.xcodeproj -scheme VoicePOCApp -configuration Debug \
+  -packageCachePath "$HOME/Library/Caches/org.swift.swiftpm" \
+  -skipPackageUpdates -onlyUsePackageVersionsFromResolvedFile CODE_SIGNING_ALLOWED=NO build
 ```
 
 ---
