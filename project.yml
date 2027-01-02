@@ -6,6 +6,9 @@ options:
   createIntermediateGroups: true
 
 settings:
+  configs:
+    Release:
+      DEVELOPMENT_TEAM: UC9R3P8ZUU
   base:
     SWIFT_VERSION: "6.0"
     MACOSX_DEPLOYMENT_TARGET: "26.0"
